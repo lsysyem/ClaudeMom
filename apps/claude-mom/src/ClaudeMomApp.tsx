@@ -1119,6 +1119,15 @@ function CapabilitiesPage({ status, busy, unlockedCount, onConfigure, onAction, 
           title="移动模拟器控制"
         />
         <FeatureCard
+          badge="官方内核"
+          checked={config.artifactsNative ?? true}
+          desc="Artifact 复用本机 Claude 3p 自带的官方渲染内核（frame-local-worker），完整支持 Design / Slides 的交互、评论与本地数据库。"
+          disabled={disabled}
+          icon={<AppWindow />}
+          onChange={(next) => onConfigure({ artifactsNative: next })}
+          title="Artifact 原生引擎"
+        />
+        <FeatureCard
           badge="macOS .app"
           checked={config.artifactApps ?? false}
           desc="允许将任意 Artifact / Frame 安装为独立桌面应用，拥有独立 Dock 图标与原生通知。"

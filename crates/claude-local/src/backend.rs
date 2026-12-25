@@ -156,6 +156,18 @@ const FULL_MODE_ONLY_ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../runtime/artifacts.mjs"),
     ),
     (
+        "frame-worker-host.mjs",
+        include_bytes!("../runtime/frame-worker-host.mjs"),
+    ),
+    (
+        "artifact-page-enhance.js",
+        include_bytes!("../runtime/artifact-page-enhance.js"),
+    ),
+    (
+        "artifacts-mcp-stdio.mjs",
+        include_bytes!("../runtime/artifacts-mcp-stdio.mjs"),
+    ),
+    (
         "remote-bridge.mjs",
         include_bytes!("../runtime/remote-bridge.mjs"),
     ),
@@ -440,6 +452,12 @@ fn gateway_config_entry(port: u16, upstream: &Upstream) -> Value {
         "inferenceModels": models,
         "modelDiscoveryEnabled": false,
         "disableDeploymentModeChooser": true,
+        // 3p 本地 TypedArtifact（Design / Slides）与 Chat 面板：开启后由桌面内置 frame-local-worker 提供服务。
+        "chatTabEnabled": true,
+        "artifactsEnabled": true,
+        "artifactsDesignEnabled": true,
+        "artifactsSlidesEnabled": true,
+        "liveArtifactsEnabled": true,
     })
 }
 
@@ -1473,6 +1491,17 @@ fn configure_backend_command(
     _instance: uuid::Uuid,
     _platform: &PlatformLaunch,
 ) {
+    let mcp_bridge_token: String = {
+        let token_path = root.join("mcp-bridge-token");
+        match fs::read_to_string(&token_path) {
+            Ok(t) if t.trim().len() >= 32 => t.trim().to_string(),
+            _ => {
+                let fresh = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+                let _ = write_private(&token_path, fresh.as_bytes());
+                fresh
+            }
+        }
+    };
     command
         .env_remove("CLAUDE_LOCAL_GATEWAY_CLIENT_TOKEN")
         .arg("--ca")
@@ -1514,6 +1543,9 @@ fn configure_backend_command(
         .env("CLAUDE_LOCAL_WATCH_RECORD", flag(config.watch_record))
         .env("CLAUDE_LOCAL_SIMULATOR", flag(config.simulator))
         .env("CLAUDE_LOCAL_ARTIFACT_APPS", flag(config.artifact_apps))
+        .env("CLAUDE_LOCAL_ARTIFACT_OFFICIAL_WORKER", if config.artifacts_native { "1" } else { "0" })
+        .env("CLAUDE_LOCAL_MCP_BRIDGE_TOKEN", &mcp_bridge_token)
+
         .env("CLAUDE_LOCAL_BUILTIN_BROWSER", flag(config.builtin_browser))
         .env("CLAUDE_LOCAL_SIDE_SESSIONS", flag(config.side_sessions))
         .env("CLAUDE_LOCAL_COWORK", flag(config.cowork))

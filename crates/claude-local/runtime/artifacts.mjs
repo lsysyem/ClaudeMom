@@ -10,7 +10,13 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import {
+  createFrameWorkerHost,
+  listAvailableTypeDirs,
+  materializeWorkerBundle,
+} from "./frame-worker-host.mjs";
 
 /** 官方内置类型。slug 是类型 UUID，前端用 slug 建实例，不要写成 "design"。 */
 const TYPES = {
@@ -244,12 +250,203 @@ export function createArtifactService({
   frameAssets = null,
   localAccount = null,
   log = () => {},
+  useOfficialWorker = false,
+  workerCacheDir = "",
+  liveArtifactsDir = "",
 }) {
   const LOCAL_ACCOUNT = {
     uuid: String(localAccount?.uuid || "00000000-0000-0000-0000-000000000000"),
     name: String(localAccount?.name || "You"),
     email: String(localAccount?.email || "you@local"),
   };
+
+  // ── 官方 3p frame-local worker 后端 ──────────────────────────
+  // 有 worker 时：类型、版本、kernel 注入、内容 API、数据库、评论全部由官方本地服务执行；
+  // 本文件自己的 HTTP 门面保留管理接口与 Design System（官方 3p 安装包不含这些类型目录时）。
+  let workerHost = null;
+  let workerStartPromise = null;
+  let workerTypes = [];
+  const LIVE_ARTIFACTS_MANIFEST = liveArtifactsDir ? path.join(liveArtifactsDir, "artifacts.json") : "";
+
+  function workerEnabled() {
+    return Boolean(useOfficialWorker && frameAssets?.readAppMember && frameAssets?.listFrameMembers);
+  }
+
+  async function ensureWorker() {
+    if (!workerEnabled()) return null;
+    if (workerHost) {
+      try { await workerStartPromise; return workerHost; } catch {}
+    }
+    if (!workerStartPromise || !workerHost) {
+      workerStartPromise = (async () => {
+        const bundle = materializeWorkerBundle({ frameAssets, cacheDir: workerCacheDir || undefined });
+        if (!bundle) throw new Error("official frame worker resources unavailable");
+        const types = listAvailableTypeDirs(bundle.typesDir);
+        if (!types.length) throw new Error("official frame worker types unavailable");
+        workerTypes = types;
+        const host = createFrameWorkerHost({
+          workerScript: bundle.workerScript,
+          wasmFile: bundle.wasmFile,
+          dataRoot: artifactRoot,
+          shellDir: bundle.shellDir,
+          runtimeDir: bundle.runtimeDir,
+          types,
+          account: LOCAL_ACCOUNT.uuid,
+          organization: localAccount?.orgUuid || "00000000-0000-0000-0000-000000000000",
+          person: LOCAL_ACCOUNT.uuid,
+          shellOrigin: origin,
+          viewerOrigin: origin,
+          contentHostSuffix: ".claudeusercontent.com",
+          log,
+        });
+        host.onEvent((ev) => {
+          if (ev.kind === "changed") {
+            for (const item of ev.acts || []) {
+              if (item?.uuid) syncLiveArtifactMirror(item.uuid).catch(() => {});
+            }
+          }
+        });
+        await host.start();
+        workerHost = host;
+        // 扫描已有作品：ClaudeMom 旧格式与官方格式兼容；官方作品首次也同步 Live 镜像供原生窗口打开。
+        try {
+          const rows = await host.list();
+          for (const row of rows) {
+            if (row?.uuid) syncLiveArtifactMirror(row.uuid).catch(() => {});
+          }
+        } catch {}
+        return host;
+      })().catch((error) => {
+        log(`[artifacts] official worker unavailable, falling back to node store: ${error?.message || error}`);
+        workerHost = null;
+        workerStartPromise = null;
+        return null;
+      });
+    }
+    return workerStartPromise;
+  }
+
+  function isWorkerType(name) {
+    if (!workerTypes.length) return true;
+    return workerTypes.some((t) => t.key === name);
+  }
+
+  /** 把作品的文本 HTML 内容镜像为官方 Live Artifact 目录，桌面主进程原生抽屉 / cowork-artifact://local 可直接打开。 */
+  async function syncLiveArtifactMirror(id) {
+    if (!LIVE_ARTIFACTS_MANIFEST || !liveArtifactsDir) return;
+    try {
+      const meta = metaOf(id);
+      if (!meta || !meta.type) return;
+      const html = buildStandalonePreviewHtml(id);
+      if (!html) return;
+      const liveId = `cm_${id.replace(/-/g, "").slice(0, 20)}`;
+      const folder = path.join(liveArtifactsDir, liveId);
+      fs.mkdirSync(folder, { recursive: true });
+      fs.writeFileSync(path.join(folder, "index.html"), html);
+      const now = Date.now();
+      const versions = (() => {
+        const { versions } = versionsOf(id);
+        const v1 = versions[0] ? Date.parse(versions[0].createdAt) || now : now;
+        return versions.length > 1 ? [v1] : [];
+      })();
+      let list = [];
+      try { list = JSON.parse(fs.readFileSync(LIVE_ARTIFACTS_MANIFEST, "utf8")); } catch {}
+      if (!Array.isArray(list)) list = [];
+      const prev = list.find((x) => x && x.id === liveId);
+      const rec = {
+        id: liveId,
+        name: meta.title || "Artifact",
+        createdAt: prev?.createdAt || now,
+        updatedAt: now,
+        isStarred: meta.starred === true,
+        ...(meta.description || (prev?.description ? { description: meta.description || prev.description } : {})),
+        ...(versions.length ? { versions } : {}),
+      };
+      const idx = list.findIndex((x) => x && x.id === liveId);
+      if (idx >= 0) list[idx] = { ...list[idx], ...rec };
+      else list.push(rec);
+      fs.mkdirSync(path.dirname(LIVE_ARTIFACTS_MANIFEST), { recursive: true });
+      fs.writeFileSync(LIVE_ARTIFACTS_MANIFEST, JSON.stringify(list));
+    } catch (error) {
+      log(`[artifacts] live mirror failed: ${error?.message || error}`);
+    }
+  }
+
+  /** 给官方 typed 类型提供一个完整的、可直接运行的 HTML 预览（用于镜像到原生窗口 / 列表预览）。 */
+  function buildStandalonePreviewHtml(id) {
+    const meta = metaOf(id);
+    const typeName = normalizedTypeName(meta);
+    const title = escapeHtml(meta.title || typeOf(typeName).title);
+    // 纯 HTML 页面直接原样返回 index.html / project/index.html
+    const direct = readFileOf(id, "index.html") || readFileOf(id, "project/index.html");
+    const icon = typeOf(typeName).favicon;
+    const summary = typeName === "slides"
+      ? buildDeckSummary(id)
+      : typeName === "design"
+        ? buildDesignSummary(id)
+        : "";
+    const filesHtml = direct ? direct.toString("utf8") : `<!doctype html>
+<html><head><meta charset="utf-8"><title>${title}</title>
+<style>
+:root { color-scheme: light; }
+body { font-family: "Inter", "Segoe UI", system-ui, sans-serif; margin: 0; padding: 32px; background: #faf9f5; color: #1f1e1b; }
+.card { max-width: 1100px; margin: 0 auto; background: #fff; border: 1px solid #e6e3dc; border-radius: 14px; padding: 28px; box-shadow: 0 2px 12px rgba(0,0,0,.04); }
+h1 { margin: 0 0 6px; font-size: 24px; }
+.sub { color: #6b6860; font-size: 13px; margin-bottom: 20px; }
+pre { background: #f6f5f1; border-radius: 8px; padding: 14px; overflow: auto; font-size: 12px; }
+</style></head><body><div class="card"><h1>${icon} ${title}</h1><div class="sub">${escapeHtml(typeOf(typeName).title)} · Local artifact</div>${summary || '<p>在 Claude 桌面端内打开以使用完整交互编辑器（支持直接编辑、评论与数据库）。</p>'}</div></body></html>`;
+    // Live Artifact 沙箱禁止 connect-src 且只允许白名单 CDN：移除外部 <link>/<script src="http..."> 避免报错，但保留内联脚本。
+    return String(filesHtml);
+  }
+
+  function buildDeckSummary(id) {
+    const deckRaw = readFileOf(id, "project/deck.json");
+    let deck = null;
+    try { deck = deckRaw ? JSON.parse(deckRaw.toString("utf8")) : null; } catch {}
+    if (!deck) return "";
+    const slides = Array.isArray(deck.slides) ? deck.slides : [];
+    const items = slides.map((s, i) => {
+      const t = typeof s?.title === "string" ? s.title : (typeof s?.heading === "string" ? s.heading : `Slide ${i + 1}`);
+      const f = s?.file || s?.html || "";
+      return `<li style="margin:8px 0;padding:10px 14px;border:1px solid #eee;border-radius:8px"><b>${i + 1}. ${escapeHtml(t)}</b>${f ? `<div style="color:#888;font-size:12px;margin-top:4px">${escapeHtml(String(f))}</div>` : ""}</li>`;
+    }).join("");
+    return `<p>共 ${slides.length} 页幻灯片。打开在线查看器可逐页播放与编辑。</p><ol style="padding:0;list-style:none">${items}</ol>`;
+  }
+
+  function buildDesignSummary(id) {
+    const raw = readFileOf(id, "project/canvas.json");
+    if (!raw) return "";
+    const text = raw.toString("utf8");
+    if (text.length < 120000) return `<pre>${escapeHtml(text)}</pre>`;
+    return `<pre>${escapeHtml(text.slice(0, 20000))}…</pre>`;
+  }
+
+  function escapeHtml(s) {
+    return String(s ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+  }
+
+  /** 读取 worker api 响应的 JSON 文本（兼容 Uint8Array body）。 */
+  function responseBodyText(r) {
+    if (!r || r.body === undefined || r.body === null) return "";
+    if (typeof r.body === "string") return r.body;
+    return Buffer.from(r.body).toString("utf8");
+  }
+
+  function writeWorkerResponse(res, method, r, extraHeaders = {}) {
+    const status = Number(r?.status) || 500;
+    const headers = { "cache-control": "no-store", ...extraHeaders };
+    for (const [k, v] of r?.headers || []) {
+      const lower = String(k).toLowerCase();
+      if (["content-length", "connection", "transfer-encoding", "origin-agent-cluster"].includes(lower)) continue;
+      if (lower === "content-type" && !v) continue;
+      headers[lower] = v;
+    }
+    const body = method === "HEAD" || r?.body === undefined || r?.body === null
+      ? Buffer.alloc(0)
+      : Buffer.isBuffer(r.body) ? r.body : Buffer.from(r.body);
+    res.writeHead(status, headers);
+    res.end(method === "HEAD" ? undefined : body);
+  }
 
   // ── 存储 ───────────────────────────────────────────────────
   function storeRoot() {
@@ -406,7 +603,7 @@ export function createArtifactService({
     return { id: newId, url: `${origin}/code/artifact/${newId}` };
   }
 
-  /** 新建一个空作品，返回 uuid。 */
+  /** 新建一个空作品，返回 uuid（同步基础版；worker 模式用 createArtifactAsync 获得官方内核初始化）。 */
   function createArtifact(typeSlug, title = "") {
     const type = typeBySlug(typeSlug);
     const id = crypto.randomUUID();
@@ -427,7 +624,31 @@ export function createArtifactService({
     return { id, url: `${origin}/code/artifact/${id}` };
   }
 
-  /** 追加一个版本；files: [{path, content, content_type, encoding}] 或从其他作品复制 [{path/as, from_slug/artifact, from_path}] */
+  /** worker 模式下通过官方 create_from_type 建实例（加载类型 release + v1 快照），并套用 title。 */
+  async function createArtifactAsync(typeSlug, title = "", sessionId = "local_chat") {
+    const type = typeBySlug(typeSlug);
+    const host = await ensureWorker();
+    if (host && isWorkerType(type)) {
+      const typeSlugUuid = typeOf(type).slug;
+      const r = await host.tool("create_from_type", {
+        slug: typeSlugUuid,
+        ...(title ? { title: String(title) } : {}),
+      }, { sessionId });
+      if (r?.result?.created) {
+        const id = r.result.created;
+        const meta = metaOf(id);
+        meta.engine = "frame-worker";
+        if (title) meta.title = String(title);
+        writeJson(path.join(dirOf(id), "desktop.json"), meta);
+        log(`[artifacts] worker created ${id} type=${type}`);
+        return { id, url: `${origin}/code/artifact/${id}` };
+      }
+      log(`[artifacts] worker create_from_type failed for ${type}: ${r?.error?.message || "unknown"}; using node store`);
+    }
+    return createArtifact(typeSlug, title);
+  }
+
+  /** 追加一个版本（同步；worker 模式请用 publishVersionAsync）。 */
   function publishVersion(id, files = [], { title, remove = [] } = {}) {
     const dir = dirOf(id);
     if (!fs.existsSync(dir)) throw new Error(`artifact not found: ${id}`);
@@ -455,10 +676,16 @@ export function createArtifactService({
         entries.push([destPath, hash, file.content_type || file.contentType || mimeOf(destPath)]);
         continue;
       }
-      const filePath = sanitizeRelPath(file.path || file.name || "");
+      const diskCandidate = file.file_path || (file.as && file.path && path.isAbsolute(String(file.path)) ? file.path : "");
+      const filePath = sanitizeRelPath(file.as || (!diskCandidate ? (file.path || file.name) : file.name) || "");
       if (!filePath) continue;
-      const raw = String(file.content ?? file.text ?? "");
-      const buffer = file.encoding === "base64" ? Buffer.from(raw, "base64") : Buffer.from(raw, "utf8");
+      let buffer;
+      if (diskCandidate && fs.existsSync(diskCandidate) && fs.statSync(diskCandidate).isFile()) {
+        buffer = fs.readFileSync(diskCandidate);
+      } else {
+        const raw = String(file.content ?? file.text ?? "");
+        buffer = file.encoding === "base64" ? Buffer.from(raw, "base64") : Buffer.from(raw, "utf8");
+      }
       const hash = sha256(buffer);
       fs.writeFileSync(blobPath(id, hash), buffer);
       entries.push([filePath, hash, file.content_type || file.contentType || mimeOf(filePath)]);
@@ -474,6 +701,107 @@ export function createArtifactService({
     writeJson(path.join(dir, "artifact.json"), doc);
     log(`artifact publish ${id} ${ver} files=${entries.length}`);
     return { id, ver, url: `${origin}/code/artifact/${id}`, files: entries.length };
+  }
+
+  /** 异步发布：worker 模式下通过官方 self 发布接口写入（自动生成原生 blob / 版本 / 类型 overlay）。 */
+  async function publishVersionAsync(id, files = [], { title, remove = [], sessionId = "local_chat" } = {}) {
+    const host = await ensureWorker();
+    if (!host) return publishVersion(id, files, { title, remove });
+    const meta = metaOf(id);
+    if (!meta || !meta.type) throw new Error(`artifact not found: ${id}`);
+    const typeName = normalizedTypeName(meta);
+
+    // 解析输入（支持 content 内联、base64、或磁盘绝对路径 path 指向本地文件 —— 但注意避免把 served path 当成本地磁盘路径）
+    const diskEntries = [];
+    for (const f of Array.isArray(files) ? files : []) {
+      if (!f || typeof f !== "object") continue;
+      const fromRef = f.from_slug || f.artifact || "";
+      const fromPathRaw = f.from_path || "";
+      let servedPath = sanitizeRelPath(f.as || f.path || f.name || "");
+      let bytes = null;
+      let contentType = f.content_type || f.contentType || "";
+      if (fromRef && fromPathRaw) {
+        const srcId = resolveId(names(), normalizeIdCandidate(fromRef));
+        const cleanFrom = sanitizeRelPath(fromPathRaw);
+        if (!srcId || !cleanFrom) throw new Error(`cannot copy from ${fromRef}:${fromPathRaw}`);
+        const copied = (await readContentFile(id, srcId, cleanFrom)) || readFileOf(srcId, cleanFrom);
+        if (!copied) throw new Error(`source file not found: ${fromPathRaw}`);
+        bytes = copied;
+        if (!servedPath) servedPath = sanitizeRelPath(path.basename(cleanFrom));
+      } else if (typeof f.content === "string" || typeof f.text === "string") {
+        bytes = f.encoding === "base64" ? Buffer.from(String(f.content ?? f.text), "base64") : Buffer.from(String(f.content ?? f.text), "utf8");
+      } else if (typeof f.path === "string" && path.isAbsolute(f.path) && fs.existsSync(f.path) && fs.statSync(f.path).isFile()) {
+        // publish_files 风格：{ as: "project/x.html", path: "/abs/on/disk/x.html" }
+        servedPath = sanitizeRelPath(f.as || path.basename(f.path));
+        bytes = fs.readFileSync(f.path);
+      } else if (typeof f.file_path === "string" && path.isAbsolute(f.file_path) && fs.existsSync(f.file_path)) {
+        servedPath = sanitizeRelPath(f.as || path.basename(f.file_path));
+        bytes = fs.readFileSync(f.file_path);
+      }
+      // 非磁盘绝对路径模式（相对 path 或 content）下，对提供的原始路径做严格 sanitize 校验，拒绝穿越。
+      const rawProvidedPath = f.as || f.path || f.name;
+      if (rawProvidedPath && !(typeof f.path === "string" && path.isAbsolute(f.path) && typeof f.content !== "string") && !f.file_path) {
+        if (!sanitizeRelPath(String(rawProvidedPath))) throw new Error(`invalid artifact file path: ${rawProvidedPath}`);
+      }
+      if (!servedPath || !bytes) throw new Error(`invalid publish file entry: ${JSON.stringify({ path: f.path, as: f.as })}`);
+      if (!contentType) contentType = mimeOf(servedPath);
+      diskEntries.push({ servedPath, bytes, contentType });
+    }
+
+    // 只有官方 worker 支持的类型（design / slides）才走 worker 发布管线；普通 HTML / Docs 走本地版本存储 + 直出 HTML。
+    if (!isWorkerType(typeName)) {
+      const r = publishVersion(id, files, { title, remove });
+      syncLiveArtifactMirror(id).catch(() => {});
+      return r;
+    }
+
+    // 走官方 tool("publish_files")（模型语义，带 base_version 并发保护、类型文件保护、标题派生、通知事件）
+    const resolvedFiles = [];
+    for (const item of diskEntries) {
+      // 官方 worker 的 publish_files 要求 files 参数中每项对应外部字节表 `{ as, bytes }`（Uint8Array）。
+      resolvedFiles.push({ as: item.servedPath, bytes: new Uint8Array(item.bytes) });
+    }
+    const args = {
+      slug: id,
+      mode: "patch",
+      files: diskEntries.map((d) => ({ as: d.servedPath, path: d.servedPath })),
+    };
+    if (Array.isArray(remove) && remove.length) args.remove = remove.map(String);
+    if (title) args.title = String(title);
+    const { latest } = latestOf(id);
+    const baseVer = latest?.ver || "v1";
+    // base_version 末尾加 "!" 表示强制以当前版本为基础合并（模型语义），非强制则传原 baseVer 享受 patch 合并。
+    args.base_version = baseVer;
+    const r = await host.toolWithFiles("publish_files", args, resolvedFiles, { sessionId, reach: "all" });
+    if (r?.error) throw new Error(r.error.message || "publish_files failed");
+    syncLiveArtifactMirror(id).catch(() => {});
+    const { latest: after } = latestOf(id);
+    return { id, slug: id, ver: after?.ver || baseVer, version: after?.ver || baseVer, url: `${origin}/code/artifact/${id}`, files: diskEntries.length };
+  }
+
+  /** 读取某个路径的文件内容：worker 模式下内容在最新版本或类型自带文件中。 */
+  async function readContentFile(id, srcId, cleanPath) {
+    const targetId = srcId || id;
+    const host = await ensureWorker();
+    if (host) {
+      const meta = metaOf(targetId);
+      if (meta && isWorkerType(normalizedTypeName(meta))) {
+        try {
+          const bootR = await host.api({ uuid: targetId, method: "GET", url: `/api/frame/${targetId}` });
+          const boot = bootR.status === 200 ? JSON.parse(responseBodyText(bootR)) : null;
+          const ver = boot?.ver;
+          if (ver) {
+            const r = await host.page({
+              uuid: targetId, method: "GET",
+              url: `https://${targetId}.claudeusercontent.com/_f/${encodeURIComponent(ver)}/${cleanPath}`,
+              headers: [["Sec-Fetch-Dest", "script"], ["Sec-Fetch-Site", "same-origin"]], dest: "script",
+            });
+            if (r.status === 200 && r.body) return Buffer.from(r.body);
+          }
+        } catch {}
+      }
+    }
+    return readFileOf(targetId, cleanPath);
   }
 
   function deleteArtifact(id) {
@@ -924,7 +1252,8 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       };
     });
     if (!doc.kind) doc.kind = "authed";
-    if (!doc.ver) doc.ver = runtimeVersion(typeName);
+    // ver 必须是当前作品的真实最新版本（shell 用它拼 /_f/<ver>/），仅在作品无版本时回退类型 runtimeVersion。
+    doc.ver = meta.engine === "frame-worker" ? (latest?.ver || runtimeVersion(typeName)) : runtimeVersion(typeName);
     doc.title = meta.title || type.title;
     doc.favicon = type.favicon;
     doc.icon = type.icon;
@@ -998,11 +1327,82 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     return { uuid: LOCAL_ACCOUNT.uuid, ...LOCAL_ACCOUNT };
   }
 
-  /** 返回 true 表示已处理。 */
+  /** 把单个作品相关的请求转交官方 worker 的 api（返回 false 表示该路径不由 worker 处理）。 */
+  async function tryWorkerApi(method, url, req, res, rawBody) {
+    const host = await ensureWorker();
+    if (!host) return false;
+    const p = url.pathname;
+    const candidates = [];
+    // /api/frame/<uuid>/... 或 /api/frame/(comments|db|self|versions|...)/<uuid>...
+    const directMatch = p.match(/^\/api\/frame\/(?:([a-z-]+)\/)?([0-9a-f-]{36})(?:\/(.*))?$/i);
+    if (directMatch) {
+      const [, group, rawUuid] = directMatch;
+      if (["retitle", "favorite", "duplicate"].includes(group || "") && !rawUuid) return false;
+      const id = resolveId(names(), rawUuid);
+      if (id && metaOf(id).engine === "frame-worker") candidates.push(id);
+    }
+    const artDb = p.match(/^\/api\/frame\/(?:comments|db)\/([0-9a-f-]{36})(?:\/|$)/i);
+    if (artDb) {
+      const id = resolveId(names(), artDb[1]);
+      if (id && metaOf(id).engine === "frame-worker") candidates.push(id);
+    }
+    // 管理面专用路径仍由本地 Node 路由负责，避免官方模拟器返回简化形状。
+    const skipPrefixes = ["/api/frame/retitle/", "/api/frame/favorite/", "/api/frame/duplicate/", "/api/frame/versions/", "/api/frame/activity/"];
+    if (skipPrefixes.some((pre) => p.startsWith(pre))) return false;
+    const targetId = candidates[0];
+    if (!targetId) return false;
+
+    const headers = [];
+    for (const [k, v] of Object.entries(req.headers || {})) {
+      const kl = String(k).toLowerCase();
+      if (["host", "connection", "content-length", "accept-encoding", "origin", "referer", "cookie"].includes(kl)) continue;
+      if (Array.isArray(v)) for (const item of v) headers.push([kl, String(item)]);
+      else if (v !== undefined) headers.push([kl, String(v)]);
+    }
+    // 让 worker 模拟器认为请求来自宿主同源 shell（asShell 也会覆写 Origin）
+    const target = `${p}${url.search || ""}`;
+    const r = await host.api({ uuid: targetId, method, url: target, headers, body: rawBody?.length ? rawBody.toString("utf8") : undefined });
+    writeWorkerResponse(res, method, r);
+    return true;
+  }
+
+  function fallbackBootOrApi(method, url, req, res, raw, { isBoot, isSelf }) {
+    const p = url.pathname;
+    const m = p.match(/^\/api\/frame\/(?:self\/)?([0-9a-f-]{36})$/i);
+    const id = m ? resolveId(names(), m[1]) : null;
+    if (isBoot && id) { touchViewed(id); json(res, frameDocument(id)); return; }
+    if (isSelf) {
+      try {
+        const parsed = JSON.parse(raw.toString("utf8"));
+        if (parsed && typeof parsed === "object") {
+          delete parsed.baseVersion;
+          delete parsed.token;
+          writeJson(path.join(dirOf(id || "_"), "state.json"), parsed);
+        }
+        json(res, { ok: true });
+      } catch { json(res, { error: "invalid_request" }, 400); }
+      return;
+    }
+    json(res, { comments: [], ok: true });
+  }
+
+  /** 返回 true 表示已处理（worker 透传路径异步完成，函数本身始终同步返回 true）。 */
   function handleFrameApi(method, url, req, res) {
     const p = url.pathname.replace(/\/+$/, "") || "/";
     if (!p.startsWith("/api/frame/")) return false;
     const q = url.searchParams;
+
+    // 单作品 boot / 数据库 / 评论 / 自发布：交给官方 worker 内核回答。
+    const isBoot = method === "GET" && /^\/api\/frame\/[0-9a-f-]{36}$/i.test(p);
+    const isDbOrComment = /^\/api\/frame\/(db|comments)\//i.test(p) && !/\/to-claude\b/.test(p);
+    const isSelf = method === "POST" && /^\/api\/frame\/self\//i.test(p);
+    if ((isBoot || isDbOrComment || isSelf) && useOfficialWorker) {
+      readBody(req).then(async (raw) => {
+        const ok = await tryWorkerApi(method, url, req, res, raw).catch(() => false);
+        if (!ok) fallbackBootOrApi(method, url, req, res, raw, { isBoot, isSelf });
+      });
+      return true;
+    }
 
     if (p === "/api/frame/contract/latest") {
       json(res, latestContract());
@@ -1048,14 +1448,14 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     }
     if (method === "POST" && /^\/api\/frame\/types\/[^/]+\/create$/.test(p)) {
       const slug = decodeURIComponent(p.split("/")[4]);
-      readBody(req).then((raw) => {
+      readBody(req).then(async (raw) => {
         let title = "";
         try {
           const parsed = JSON.parse(raw);
           if (parsed && typeof parsed.title === "string") title = parsed.title;
         } catch {}
         const typeName = typeBySlug(slug);
-        const { id } = createArtifact(typeName, title);
+        const { id } = await createArtifactAsync(typeName, title, `local_blank_${crypto.randomUUID()}`);
         json(res, { slug: id, id, url: `${origin}/code/artifact/${id}`, type_slug: typeOf(typeName).slug });
       });
       return true;
@@ -1446,6 +1846,45 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
 
     const id = resolveId(names(), String(hostName).split(".")[0]);
 
+    // 官方 worker 内容服务器：原生处理 /_t 凭证、/_runtime、/_f/<ver>、/_blob、cookie 换发与 CSP。
+    if (useOfficialWorker && id) {
+      const meta = metaOf(id);
+      const isWorkerItem = meta?.engine === "frame-worker" && meta?.type && isWorkerType(normalizedTypeName(meta));
+      if (isWorkerItem && /^\/(?:_f\/|_runtime\/|_blob\/|_t(?:\?|$))/.test(p + (url.search || ""))) {
+        (async () => {
+          try {
+            const host = await ensureWorker();
+            if (!host) return false;
+            const headers = [];
+            for (const [k, v] of Object.entries(req.headers || {})) {
+              const kl = String(k).toLowerCase();
+              if (["host", "connection", "origin", "referer", "accept-encoding", "content-length"].includes(kl)) continue;
+              if (v !== undefined) headers.push([kl, Array.isArray(v) ? v.join(", ") : String(v)]);
+            }
+            if (!headers.some(([k]) => k === "sec-fetch-dest")) headers.push(["sec-fetch-dest", "iframe"]);
+            const r = await host.page({
+              uuid: id,
+              method: req.method || "GET",
+              url: `https://${id}.claudeusercontent.com${p}${url.search || ""}`,
+              headers,
+              dest: "",
+            });
+            const extra = { "x-content-type-options": "nosniff" };
+            // 重定向 Location 若是相对路径，保持原样（浏览器在内容子域内跳转）
+            writeWorkerResponse(res, req.method || "GET", r, extra);
+            return true;
+          } catch {
+            return false;
+          }
+        })().then((ok) => {
+          if (!ok && !res.writableEnded && !res.headersSent) {
+            json(res, { error: "not_found" }, 404);
+          }
+        });
+        return true;
+      }
+    }
+
     const match = /^\/_f\/([^/]+)\/?(.*)$/.exec(p);
     if (match) {
       const ver = match[1];
@@ -1460,6 +1899,16 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
         if (manifest) return json(res, manifest), true;
         if (frameRoot && sendSafeDiskFile(res, path.join(frameRoot, "runtime", effective), "_files.json")) return true;
         return json(res, { files: {} }), true;
+      }
+      if ((rest === "index.html" || rest === "") && meta?.engine === "html") {
+        // 普通单页 HTML 作品：直接输出其 index.html（或回退 previewHtml），注入 CSP 允许内联脚本与同源资源。
+        const rawHtml = readFileOf(id, "index.html") || readFileOf(id, "project/index.html");
+        if (rawHtml) {
+          return send(res, 200, "text/html; charset=utf-8", rawHtml, {
+            "cache-control": "no-store",
+            "content-security-policy": "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob: https:; font-src 'self' data: https:; connect-src 'self'; frame-ancestors https://claude.ai https://*.claude.ai",
+          }), true;
+        }
       }
       if (rest.startsWith("project/")) {
         const clean = sanitizeRelPath(rest);
@@ -1506,14 +1955,32 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       send(res, 404, "text/html; charset=utf-8", "<!doctype html><meta charset=utf-8><p>Artifact not found</p>");
       return true;
     }
+    // 纯 HTML 作品在非 iframe（用户直接打开新标签）时直接渲染内容页面；iframe 内嵌仍走查看器壳子或直出。
+    if (metaOf(id).engine === "html" && req.headers["sec-fetch-dest"] !== "iframe" && url.searchParams.get("chrome") !== "none" && !url.searchParams.get("product")) {
+      const rawHtml = readFileOf(id, "index.html") || readFileOf(id, "project/index.html");
+      if (rawHtml) {
+        send(res, 200, "text/html; charset=utf-8", rawHtml, {
+          "cache-control": "no-store",
+          "content-security-policy": "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob: https:; font-src 'self' data: https:;",
+        });
+        return true;
+      }
+    }
+    // 非 iframe 的顶层访问且不是纯 HTML 作品：返回一个全屏内嵌官方 shell 的宿主页面（绕开 SPA 云端路由限制）。
+    if (req.headers["sec-fetch-dest"] === "document" && url.searchParams.get("chrome") !== "none") {
+      const frameSrc = `${origin}/code/artifact/${id}?chrome=none&org=${encodeURIComponent(localAccount?.orgUuid || "00000000-0000-0000-0000-000000000000")}`;
+      const hostHtml = `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(metaOf(id).title || "Artifact")}</title><style>html,body{margin:0;height:100%;background:#fff}iframe{width:100%;height:100%;border:0;display:block}</style></head><body><iframe src="${escapeHtml(frameSrc)}" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads allow-pointer-lock" allow="fullscreen"></iframe></body></html>`;
+      send(res, 200, "text/html; charset=utf-8", hostHtml, { "cache-control": "no-store" });
+      return true;
+    }
     const resource = officialAssets?.read?.("/frame-shell.html") || frameAssets?.readShell?.("frame-shell.html");
     if (!resource || !resource.body) {
       send(res, 503, "text/plain; charset=utf-8", "frame shell unavailable");
       return true;
     }
     const contentHost = `${id}.claudeusercontent.com`;
-    const attrs = `data-frame-uuid="${id}" data-frame-uchost="${contentHost}"`;
-    const embedded = req.headers["sec-fetch-dest"] === "iframe" && req.headers["sec-fetch-site"] === "same-origin";
+    const embedded = req.headers["sec-fetch-dest"] === "iframe";
+    const attrs = `data-frame-uuid="${id}" data-frame-uchost="${contentHost}" data-frame-ucscheme="https:" data-frame-readscheme="https:" data-frame-drawer-grant data-frame-no-report`;
     let html = Buffer.isBuffer(resource.body) ? resource.body.toString("utf8") : String(resource.body);
     const inject = (needle, replacement) => {
       const at = html.toLowerCase().indexOf(needle);
@@ -1521,7 +1988,11 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     };
     inject("<html", `<html ${attrs}${embedded ? " data-embedded" : ""}`);
     inject('<div id="frame-slot"', `<div id="frame-slot" ${attrs}`);
-    send(res, 200, "text/html; charset=utf-8", html, { "x-content-type-options": "nosniff" });
+    send(res, 200, "text/html; charset=utf-8", html, {
+      "x-content-type-options": "nosniff",
+      "cache-control": "no-store",
+      "content-security-policy": `default-src 'self' data: blob:; script-src 'unsafe-inline' 'unsafe-eval' 'self' blob:; style-src 'unsafe-inline' 'self'; img-src 'self' data: blob: https:; font-src 'self' data: https:; connect-src 'self' https://${contentHost}; frame-src https://${contentHost} blob: data:; worker-src 'self' blob:`,
+    });
     return true;
   }
 
@@ -1798,12 +2269,124 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
     }
   }
 
+  /** 异步工具入口：支持官方 publish_files（磁盘 path + 自动建作品）、describe_type、open_artifact 等。 */
+  async function callToolAsync(name, args = {}) {
+    if (!["publish_files", "publish_version", "edit_version", "create_from_type", "create_artifact", "describe_type", "open_artifact", "read_artifact"].includes(name)) {
+      return callTool(name, args);
+    }
+    try {
+      const requireId = (value) => {
+        const id = resolveId(names(), normalizeIdCandidate(value));
+        if (!id) throw new Error(`artifact not found: ${value || ""}`);
+        return id;
+      };
+      switch (name) {
+        case "create_from_type":
+        case "create_artifact": {
+          const typeSlug = args.type_slug || args.slug || args.type || "";
+          const created = await createArtifactAsync(typeSlug, args.title || "");
+          const id = created.id;
+          syncLiveArtifactMirror(id).catch(() => {});
+          return {
+            content: [
+              { type: "text", text: JSON.stringify({ slug: id, url: `${origin}/code/artifact/${id}`, version: "v1", type: typeBySlug(typeSlug), title: metaOf(id).title }) },
+            ],
+            ...(useOfficialWorker ? { _meta: { coworkTypedArtifactCreated: id } } : {}),
+          };
+        }
+        case "describe_type": {
+          const host = await ensureWorker();
+          if (host) {
+            const slug = args.slug || typeOf(typeBySlug(args.type || "design")).slug;
+            const r = await host.tool("describe_type", { slug, ...(args.file ? { file: args.file } : {}) }, { sessionId: args.__sessionId || "local_chat" });
+            if (r?.result?.blocks) return { content: r.result.blocks.map((b) => ({ type: "text", text: b })) };
+            if (r?.error) return toolResult(r.error.message, true);
+          }
+          return callTool("list_types", {});
+        }
+        case "open_artifact": {
+          const id = requireId(args.slug || args.id);
+          return toolResult({ slug: id, url: `${origin}/code/artifact/${id}`, title: metaOf(id).title });
+        }
+        case "read_artifact":
+        case "get_artifact": {
+          const id = requireId(args.slug || args.id);
+          const { versions } = versionsOf(id);
+          return toolResult({ slug: id, url: `${origin}/code/artifact/${id}`, title: metaOf(id).title, version: versions.at(-1)?.ver, versions: versions.map((v) => ({ ver: v.ver, createdAt: v.createdAt })) });
+        }
+        case "publish_version":
+        case "edit_version":
+        case "publish_files": {
+          const slugInput = args.slug || args.artifact_slug || args.id;
+          const explicitUuid = slugInput && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(slugInput));
+          let id;
+          let baseVersionNote = "";
+          if (explicitUuid) {
+            id = requireId(slugInput);
+          } else if (slugInput && String(slugInput).trim()) {
+            // 传了 slug 但不是合法 UUID（如 "../bad"）-> 视为找不到作品，不偷偷新建。
+            return toolResult(`artifact not found: ${slugInput}`, true);
+          } else {
+            // publish_files 不传 slug 时直接新建一个作品
+            const filesArr = Array.isArray(args.files) ? args.files : [];
+            const paths = filesArr.map((f) => String(f?.as || f?.path || ""));
+            const hasTypedContent = paths.some((p) => p.startsWith("project/")) || paths.some((p) => /canvas\.json$|deck\.json$/.test(p));
+            if (args.type) {
+              const created = await createArtifactAsync(typeBySlug(args.type), args.title || "", args.__sessionId || "local_chat");
+              id = created.id;
+            } else if (!hasTypedContent) {
+              // 纯 HTML 网页作品：建一个原生 HTML 作品（type: docs 内部标记 plain_html，预览直出 HTML）
+              const idNew = crypto.randomUUID();
+              const dir = dirOf(idNew);
+              fs.mkdirSync(dir, { recursive: true });
+              writeJson(path.join(dir, "desktop.json"), {
+                format: 1, type: "docs", title: String(args.title || "Untitled"), createdTitle: String(args.title || "Untitled"), createdBySessionId: args.__sessionId || "local_chat", engine: "html",
+              });
+              writeJson(path.join(dir, "artifact.json"), { format: 1, versions: [{ ver: "v1", createdAt: new Date().toISOString(), entry: "publish", files: [] }] });
+              id = idNew;
+            } else {
+              const guessSlides = paths.some((p) => /deck\.json$|slides\//i.test(p));
+              const created = await createArtifactAsync(guessSlides ? "slides" : "design", args.title || "", args.__sessionId || "local_chat");
+              id = created.id;
+            }
+          }
+          // 非官方类型（docs / html）统一打 engine:"html" 标记，确保内容预览直接输出 HTML 页面。
+          if (!isWorkerType(normalizedTypeName(metaOf(id)))) {
+            const m = metaOf(id);
+            if (!m.engine) { m.engine = "html"; writeJson(path.join(dirOf(id), "desktop.json"), m); }
+          }
+          let result;
+          if (useOfficialWorker) {
+            // 官方 publish_files：允许传磁盘绝对路径 `path` 与 served 路径 `as`
+            result = await publishVersionAsync(id, args.files || [], { title: args.title, remove: args.remove, sessionId: args.__sessionId || "local_chat" });
+            const { versions } = versionsOf(id);
+            const latestVer = versions.at(-1)?.ver || result.ver;
+            result = { ...result, version: latestVer, title: metaOf(id).title };
+          } else {
+            result = publishVersion(id, args.files || [], { title: args.title, remove: args.remove });
+          }
+          syncLiveArtifactMirror(id).catch(() => {});
+          return {
+            content: [
+              { type: "text", text: JSON.stringify({ slug: id, url: `${origin}/code/artifact/${id}`, version: result.ver, title: metaOf(id).title, ...baseVersionNote }) },
+              { type: "text", text: "Artifact saved. Tell the user you created or updated it (not that you published it, which implies sharing)." },
+            ],
+          };
+        }
+        default:
+          return callTool(name, args);
+      }
+    } catch (error) {
+      return toolResult(String(error?.message || error), true);
+    }
+  }
+
   /** JSON-RPC over HTTP（MCP streamable HTTP）。 */
   async function handleMcp(req, res) {
     const raw = await readBody(req);
     let msg;
     try {
-      msg = JSON.parse(raw);
+      msg = Array.isArray(JSON.parse(raw.toString("utf8"))) ? JSON.parse(raw.toString("utf8"))[0] : JSON.parse(raw.toString("utf8"));
     } catch {
       return json(res, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } }), true;
     }
@@ -1813,18 +2396,18 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
       reply({ protocolVersion: msg.params?.protocolVersion || "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "claude-artifacts", version: "local" } });
       return true;
     }
-    if (msg.method === "notifications/initialized" || msg.method === "ping") {
+    if (String(msg.method || "").startsWith("notifications/") || msg.method === "ping") {
       res.writeHead(202, { "content-length": 0 });
       res.end();
       return true;
     }
     if (msg.method === "tools/list") {
-      reply({ tools: TOOLS });
+      reply({ tools: mcpToolsList() });
       return true;
     }
     if (msg.method === "tools/call") {
       try {
-        reply(callTool(String(msg.params?.name || ""), msg.params?.arguments || {}));
+        reply(await callToolAsync(String(msg.params?.name || ""), msg.params?.arguments || {}));
       } catch (error) {
         reply(toolResult(String(error?.message || error), true));
       }
@@ -1832,6 +2415,53 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
     }
     json(res, { jsonrpc: "2.0", id, error: { code: -32601, message: "method not found" } });
     return true;
+  }
+
+  function mcpToolsList() {
+    const base = TOOLS.filter((t) => t.name !== "publish_files");
+    return [
+      ...base,
+      {
+        name: "publish_files",
+        description: "Publish files to an artifact (creates one when slug is omitted). Each entry: {as: served path like project/index.html, path: absolute file path on disk OR content: inline text, content_type?}. Supports mode 'patch' (default) or 'replace' with base_version.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            slug: { type: "string", description: "Artifact UUID; omit to create a new artifact." },
+            title: { type: "string" },
+            base_version: { type: "string" },
+            mode: { type: "string", enum: ["patch", "replace"] },
+            files: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  as: { type: "string" },
+                  path: { type: "string" },
+                  content: { type: "string" },
+                  content_type: { type: "string" },
+                  encoding: { type: "string" },
+                  from_slug: { type: "string" },
+                  from_path: { type: "string" },
+                },
+              },
+            },
+            remove: { type: "array", items: { type: "string" } },
+          },
+          required: ["files"],
+        },
+      },
+      {
+        name: "open_artifact",
+        description: "Show an artifact card in the conversation so the user can open it. Pass the artifact's slug (UUID).",
+        inputSchema: { type: "object", properties: { slug: { type: "string" } }, required: ["slug"] },
+      },
+      {
+        name: "describe_type",
+        description: "Read a type's instructions and reference file list by type slug (Design, Slides, etc.).",
+        inputSchema: { type: "object", properties: { slug: { type: "string" }, file: { type: "string" } }, required: ["slug"] },
+      },
+    ];
   }
 
   /** 聊天链路给上游模型的 tools 数组（名字对齐官方 MCP 前缀）。 */
@@ -1884,6 +2514,34 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
     return { ok: !result.isError, text, artifact };
   }
 
+  async function runChatToolAsync(name, input) {
+    const bare = String(name || "").replace(/^mcp__claude-artifacts__/, "");
+    if (bare === name) return { ok: false, text: `unknown tool: ${name}` };
+    let result;
+    try {
+      result = await callToolAsync(bare, input || {});
+    } catch (error) {
+      result = toolResult(String(error?.message || error), true);
+    }
+    const text = result.content?.[0]?.text || "";
+    let artifact = null;
+    try {
+      const value = JSON.parse(text);
+      if (
+        value &&
+        value.slug &&
+        bare !== "list_artifacts" &&
+        bare !== "list_design_systems" &&
+        bare !== "list_types" &&
+        bare !== "set_default_design_system"
+      ) {
+        const title = value.title || metaOf(value.slug).title || "Artifact";
+        artifact = { id: value.slug, title, url: `${origin}/code/artifact/${value.slug}` };
+      }
+    } catch {}
+    return { ok: !result.isError, text, artifact };
+  }
+
   return {
     artifacts: {
       listArtifacts,
@@ -1912,7 +2570,18 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
     handleMcp,
     chatTools,
     runChatTool,
+    runChatToolAsync,
     latestContract,
     storeRoot,
+    callTool,
+    callToolAsync,
+    createArtifactAsync,
+    publishVersionAsync,
+    ensureWorker,
+    ready() { return ensureWorker(); },
+    close() {
+      try { workerHost?.close(); } catch {}
+      workerHost = null;
+    },
   };
 }

@@ -64,6 +64,8 @@ pub struct ClaudeLocalSettings {
     pub simulator: bool,
     /// 允许把 Artifact / Frame 安装为独立 macOS 桌面应用（ArtifactApps，默认关）。
     pub artifact_apps: bool,
+    /// Artifact 使用官方 3p 本地引擎（官方 frame-local-worker 内核渲染 Design / Slides），默认开。
+    pub artifacts_native: bool,
     /// 内置 Chromium 浏览器面板与 Chrome 扩展（builtinBrowser，默认关）。
     pub builtin_browser: bool,
     /// 并行子会话（sideSessions，主任务旁可同时开多个子会话，默认关）。
@@ -100,6 +102,7 @@ impl Default for ClaudeLocalSettings {
             watch_record: false,
             simulator: false,
             artifact_apps: false,
+            artifacts_native: true,
             builtin_browser: false,
             side_sessions: false,
         }

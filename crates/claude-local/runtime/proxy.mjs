@@ -165,6 +165,18 @@ const pagePlan = !gatewayOnly && runtime.managed && runtime.pagePlan
   ? createPagePlan({ planFile: path.resolve(runtime.pagePlan), isPrivate: isPrivateFile })
   : null;
 const PAGE_TOKEN = crypto.randomBytes(32).toString("hex");
+let mcpBridgeTokenCached = "";
+function mcpBridgeToken() {
+  if (mcpBridgeTokenCached) return mcpBridgeTokenCached;
+  if (process.env.CLAUDE_LOCAL_MCP_BRIDGE_TOKEN) return (mcpBridgeTokenCached = process.env.CLAUDE_LOCAL_MCP_BRIDGE_TOKEN);
+  const tokenFile = STATE_FILE ? path.join(path.dirname(STATE_FILE), "mcp-bridge-token") : "";
+  if (tokenFile) {
+    try { const existing = fs.readFileSync(tokenFile, "utf8").trim(); if (existing.length >= 32) return (mcpBridgeTokenCached = existing); } catch {}
+    const fresh = crypto.randomBytes(32).toString("hex");
+    try { fs.writeFileSync(tokenFile, fresh, { encoding: "utf8", mode: 0o600 }); return (mcpBridgeTokenCached = fresh); } catch {}
+  }
+  return (mcpBridgeTokenCached = crypto.randomBytes(32).toString("hex"));
+}
 const backendHost = pagePlan
   ? createBackendHost({ runner: defaultRunnerPath(path.dirname(fileURLToPath(import.meta.url))), log: (...a) => log(...a) })
   : null;
@@ -184,6 +196,16 @@ const pageApi = pagePlan
 // 插在官方脚本之前（有本地化 shim 时在它之后），这样扩展能赶在页面脚本前做事（比如包一层 fetch）。
 // 页面脚本带 nonce 时抄给我们的标签：线上外壳的 CSP 按 nonce 放行脚本。
 // 拓展包的脚本带 defer：等页面解析完再按顺序执行（那时 <body> 已经在了），仍然早于官方的模块脚本。
+const ARTIFACT_PAGE_ENHANCE_PATH = "/__claude_local/artifact-page-enhance.js";
+function injectArtifactEnhanceScript(htmlBody) {
+  if (gatewayOnly || !htmlBody) return htmlBody;
+  const html = Buffer.isBuffer(htmlBody) ? htmlBody.toString("utf8") : String(htmlBody);
+  if (html.includes(ARTIFACT_PAGE_ENHANCE_PATH)) return htmlBody;
+  const tag = `<script src="${ARTIFACT_PAGE_ENHANCE_PATH}" defer></script>`;
+  const closeBody = html.toLowerCase().lastIndexOf("</body>");
+  if (closeBody === -1) return Buffer.isBuffer(htmlBody) ? Buffer.from(html + tag) : html + tag;
+  return (Buffer.isBuffer(htmlBody) ? html.slice(0, closeBody) + tag + html.slice(closeBody) : html.slice(0, closeBody) + tag + html.slice(closeBody));
+}
 function addExtensions(body) {
   const assets = [
     ...(extensions?.assets() ?? []),
@@ -677,6 +699,17 @@ const FRAME_ROOT = process.env.CLAUDE_LOCAL_FRAME_ROOT || (
   STATE_FILE ? path.join(path.dirname(STATE_FILE), "frame-runtime") : path.join(here, "frame-runtime")
 );
 const FRAME_ASSETS_AVAILABLE = Boolean(officialAssets?.read?.("/frame-shell.html"));
+const ARTIFACT_OFFICIAL_WORKER = !gatewayOnly && process.env.CLAUDE_LOCAL_ARTIFACT_OFFICIAL_WORKER !== "0";
+const COWORK_FILES_ROOT = (() => {
+  try {
+    const dir = claudeAppDataDir();
+    for (const candidate of [path.join(dir, "claude_desktop_config.json")]) {
+      const cfg = JSON.parse(fs.readFileSync(candidate, "utf8"));
+      if (cfg.coworkUserFilesPath) return path.resolve(cfg.coworkUserFilesPath);
+    }
+  } catch {}
+  return path.join(os.homedir(), "Claude");
+})();
 const artifactService = gatewayOnly ? null : createArtifactService({
   artifactRoot: ARTIFACT_ROOT,
   frameRoot: FRAME_ROOT,
@@ -685,7 +718,11 @@ const artifactService = gatewayOnly ? null : createArtifactService({
   frameAssets,
   localAccount: ACCOUNT,
   log,
+  useOfficialWorker: ARTIFACT_OFFICIAL_WORKER,
+  workerCacheDir: STATE_FILE ? path.join(path.dirname(STATE_FILE), "cache") : "",
+  liveArtifactsDir: ARTIFACT_OFFICIAL_WORKER ? path.join(COWORK_FILES_ROOT, "Artifacts") : "",
 });
+
 const SKILLS_ROOT = process.env.CLAUDE_LOCAL_SKILLS_ROOT || (
   STATE_FILE ? path.join(path.dirname(STATE_FILE), "skills") : path.join(here, "skills")
 );
@@ -1597,6 +1634,11 @@ function mockApi(req, res, url) {
       // 只要这个列表返回了，客户端就不再用内置兜底表（兜底表里它是强制开启的），
       // 缺了它右侧文件面板会一直显示「Inline preview isn’t available」。其余字段走客户端默认值。
       "1978029737": gbVal({ coworkNativeFilePreview: true }),
+      // 官方本地 Artifact 工具与 hostLoopMode：
+      // 2940196192 = coworkArtifacts（主进程内置 create_artifact / update_artifact / list_artifacts 与原生查看器门控）
+      // 1143815894 = hostLoopMode fallback（本地 agent loop，使 Artifact 工具可挂载）
+      "2940196192": gbBool(true),
+      "1143815894": gbBool(true),
     };
     // 后台模式的 macOS 版本上限（Claude 内置默认 26.x，系统更新就提示「暂不支持」）。
     // 强制开启时把上限抬到 99，新系统也放行。
@@ -2720,7 +2762,7 @@ function proxyUpstream(req, res, url) {
           );
         }
         // 缓存里存原文，注入只改这次返回的页面。
-        const page = document && isHtmlResponse(up.statusCode, up.headers) ? addExtensions(body) : body;
+        const page = document && isHtmlResponse(up.statusCode, up.headers) ? injectArtifactEnhanceScript(addExtensions(body)) : body;
         res.writeHead(up.statusCode, bufferedResponseHeaders(up.headers, page.length));
         res.end(page);
       });
@@ -2753,7 +2795,7 @@ function proxyUpstream(req, res, url) {
         res.end("upstream unavailable (doc stub suppressed)\n");
         return;
       }
-      const page = isHtmlResponse(meta.status, meta.headers) ? addExtensions(body) : body;
+      const page = isHtmlResponse(meta.status, meta.headers) ? injectArtifactEnhanceScript(addExtensions(body)) : body;
       res.writeHead(meta.status || 200, bufferedResponseHeaders(meta.headers, page.length));
       res.end(page);
       log(`CACHE HIT ${url.pathname}`);
@@ -3221,8 +3263,30 @@ function handle(req, res, hostHeader) {
   const hostName = url.hostname.toLowerCase();
   const isMainClaudeHost = /^(claude\.ai|www\.claude\.ai|claude\.com|www\.claude\.com)$/.test(hostName);
 
+  if (!gatewayOnly && url.pathname === "/__claude_local/mcp-bridge-info" && req.method === "GET") {
+    const remoteAddr = String(req.socket?.remoteAddress || "");
+    const isLoopback = remoteAddr === "127.0.0.1" || remoteAddr === "::1" || remoteAddr === "::ffff:127.0.0.1";
+    if (!isLoopback) return json(res, { error: "forbidden" }, 403);
+    return json(res, {
+      port: listeningPort,
+      token: mcpBridgeToken(),
+      script: path.join(here, "artifacts-mcp-stdio.mjs"),
+    });
+  }
+
+  // Artifact 页面增强脚本（同源脚本，仅回自己注入的固定 JS）。
+  if (!gatewayOnly && url.pathname === ARTIFACT_PAGE_ENHANCE_PATH && (req.method === "GET" || req.method === "HEAD")) {
+    const body = fs.readFileSync(path.join(here, "artifact-page-enhance.js"));
+    res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "content-length": body.length, "cache-control": "no-store" });
+    return res.end(req.method === "HEAD" ? undefined : body);
+  }
+
   // Artifacts：MCP 端点（主站与 api.anthropic.com 均可用），经鉴权闸。
-  if (req.method === "POST" && url.pathname === "/api/artifacts/mcp") {
+  // 兼容浏览器 frame broker 请求的 /api/artifacts/mcp/data 子路径。
+  if ((req.method === "POST" || req.method === "GET") && (url.pathname === "/api/artifacts/mcp" || url.pathname === "/api/artifacts/mcp/data")) {
+    if (req.method === "GET" && url.pathname === "/api/artifacts/mcp") {
+      return json(res, { name: "claude-artifacts", status: "ok", tools: ["create_from_type", "publish_files", "publish_version", "open_artifact"] });
+    }
     return serveArtifactsMcp(req, res, url, hostName);
   }
   // 作品内容子域：<uuid>.claudeusercontent.com 的 _f/<ver>/*、_runtime/* 与 sandbox raw 预览。
@@ -3240,16 +3304,24 @@ function handle(req, res, hostHeader) {
   if (isMainClaudeHost && ["GET", "HEAD"].includes(req.method) && url.pathname.startsWith("/_shell/")) {
     if (artifactService.serveShellAsset(res, url.pathname)) return;
   }
-  // 查看器外壳：iframe / product=viewer 的 /code/artifact/<uuid>，以及短链 /artifact/<short>。
+  // 查看器外壳：iframe / product=viewer / chrome=none 的 /code/artifact/<uuid>，以及短链 /artifact/<short>。
+  // 顶层直接访问（浏览器打开新标签）也直接给 shell 查看器，避免 SPA 路由守卫把它跳走。
   if (
+    artifactService &&
     isMainClaudeHost &&
     (req.method === "GET" || req.method === "HEAD") &&
     /^\/(?:code\/(?:artifact|frame)|artifact)\/[0-9A-Za-z_-]{8,36}$/.test(url.pathname) &&
     (url.searchParams.get("product") === "viewer" ||
+      url.searchParams.get("chrome") === "none" ||
       req.headers["sec-fetch-dest"] === "iframe" ||
+      req.headers["sec-fetch-dest"] === "document" ||
       url.pathname.startsWith("/artifact/"))
   ) {
     return artifactService.serveViewerShell(req, res, url);
+  }
+  // /api/frame/* 在 api.anthropic.com 等非主站域上也可能被请求，统一优先交给本地 Artifact 服务处理。
+  if (artifactService && url.pathname.startsWith("/api/frame/") && !isMainClaudeHost) {
+    if (artifactService.handleFrameApi(req.method, url, req, res)) return;
   }
   if (MODE === "mock" && req.method === "GET" &&
       (isMainClaudeHost || hostName === "api.anthropic.com") &&
@@ -3399,7 +3471,7 @@ function handle(req, res, hostHeader) {
     !path.extname(url.pathname) &&
     !/^\/(?:api|edge-api|v1|claudeai-rpc)(?:\/|$)/.test(url.pathname)
   ) {
-    const shell = addExtensions(officialShell);
+    const shell = injectArtifactEnhanceScript(addExtensions(officialShell));
     res.writeHead(200, {
       "content-type": "text/html; charset=utf-8",
       "content-length": Buffer.byteLength(shell),
@@ -3752,7 +3824,7 @@ function handle(req, res, hostHeader) {
       const cached = fs.readFileSync(cp);
       // 文档导航只允许真外壳通过；桩体/重定向（登出落地页）改走外壳兜底
       if (!docNav || (meta.status === 200 && cached.length >= 4096)) {
-        const body = docNav && !meta.headers?.["content-encoding"] ? addExtensions(cached) : cached;
+        const body = docNav && !meta.headers?.["content-encoding"] ? injectArtifactEnhanceScript(addExtensions(cached)) : cached;
         res.writeHead(meta.status && meta.status < 400 ? 200 : meta.status, {
           ...meta.headers,
           "content-length": body.length,
@@ -4002,6 +4074,16 @@ const outer = http.createServer((req, res) => {
   if (!gatewayOnly && req.method === "GET" && u.pathname === CONNECTOR_SIGN_IN_PATH) return connectorSignInCallback(res, u);
   if (runtime.managed && req.headers.origin !== undefined) return json(res, { error: "Browser origins are not allowed" }, 403);
   if (req.method === "GET" && u.pathname === "/__codex_claude_local/health") return json(res, health());
+  // 本地 stdio MCP 桥接端点：仅本机回环地址 + 本次运行的桥接令牌可用（供 claude_desktop_config.json 注入的 MCP 使用）。
+  if (!gatewayOnly && u.pathname === "/__claude_local/artifacts-mcp") {
+    const remoteAddr = String(req.socket?.remoteAddress || "");
+    const isLoopback = remoteAddr === "127.0.0.1" || remoteAddr === "::1" || remoteAddr === "::ffff:127.0.0.1";
+    if (!isLoopback || req.method !== "POST") return json(res, { error: "forbidden" }, 403);
+    const suppliedToken = String(req.headers["x-claude-mom-mcp-token"] || "");
+    const a = Buffer.from(suppliedToken), b = Buffer.from(mcpBridgeToken());
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return json(res, { error: "unauthorized" }, 401);
+    return artifactService.handleMcp(req, res);
+  }
   if (runtime.managed) {
     const bearer = typeof req.headers.authorization === "string" && req.headers.authorization.startsWith("Bearer ")
       ? req.headers.authorization.slice(7) : "";
@@ -4172,14 +4254,16 @@ function shutdown() {
   if (stopping) return;
   stopping = true;
   clearTimeout(readyWriteTimer);
-  stateStore?.flush();
-  backendHost?.stopAll();
-  frameAssets?.close();
-  officialAssets?.close();
-  remoteBridge?.close();
-  outer.close(() => process.exit(0));
+  try { stateStore?.flush(); } catch {}
+  try { backendHost?.stopAll(); } catch {}
+  try { artifactService?.close?.(); } catch {}
+  try { frameAssets?.close(); } catch {}
+  try { officialAssets?.close(); } catch {}
+  try { remoteBridge?.close(); } catch {}
+  try { outer.close(); } catch {}
   for (const socket of clientSockets) socket.destroy();
-  setTimeout(() => process.exit(0), 1000).unref();
+  // 立即以 0 退出，避免 worker / keep-alive 句柄让 outer.close 回调挂起导致超时强杀（exit code null）。
+  process.exit(0);
 }
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);

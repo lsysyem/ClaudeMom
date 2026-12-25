@@ -31,8 +31,8 @@ const ARTIFACT_SYSTEM = [
   "Artifacts: when the user asks for a page, dashboard, poster, design, slides, design system or any visual deliverable, build it with the artifact tools instead of pasting HTML into the reply.",
   "Type slugs: Design = bcd2878f-a88d-4094-a616-8e39d8a5fd8a, Slides = 3e9dc3d6-8a10-4143-ac0b-5af4f2b03a61, Docs = c8f0b311-af6a-4d22-a07b-61eb818fc35d, Design System = 23336be2-ea67-47fa-abc1-ead8c645a326 (a bare name also works).",
   "Before creating a design or slides artifact, call mcp__claude-artifacts__list_design_systems to check for a default or available design system and apply its tokens when present.",
-  "Call mcp__claude-artifacts__create_from_type with the type slug to get an artifact id, then mcp__claude-artifacts__publish_version with project/ files (project/index.html, project/canvas.json, project/tokens.json …).",
-  "Files must be self-contained HTML (inline CSS/JS). After publishing, keep the chat reply short and say the artifact opens in the Artifact panel.",
+  "Call mcp__claude-artifacts__create_from_type with the type slug to get an artifact id, then mcp__claude-artifacts__publish_files (or publish_version) with project/ files (project/index.html, project/canvas.json, project/deck.json …).",
+  "Files must be self-contained HTML (inline CSS/JS). After publishing, keep the chat reply short and say the artifact opens in the Artifact panel; the app automatically appends a clickable card link.",
 ].join(" ");
 
 function defaultGatewayRequest(target, options, callback) {
@@ -375,7 +375,9 @@ export function createConversationService({
           const toolResults = [];
           turn.toolCalls ||= [];
           for (const call of result.toolCalls) {
-            const outcome = artifacts.runChatTool(call.name, call.input);
+            const outcome = artifacts.runChatToolAsync
+              ? await artifacts.runChatToolAsync(call.name, call.input)
+              : artifacts.runChatTool(call.name, call.input);
             log?.(`artifact tool ${call.name} ok=${outcome.ok}`);
             turn.toolCalls.push({
               id: call.id,
@@ -384,6 +386,12 @@ export function createConversationService({
               result: outcome.text,
               artifact: outcome.artifact || null,
             });
+            if (outcome.artifact?.url) {
+              turn.artifactsToLink ||= [];
+              if (!turn.artifactsToLink.some((a) => a.id === outcome.artifact.id)) {
+                turn.artifactsToLink.push({ id: outcome.artifact.id, title: outcome.artifact.title, url: outcome.artifact.url });
+              }
+            }
             toolResults.push({
               type: "tool_result",
               tool_use_id: call.id,
@@ -396,6 +404,14 @@ export function createConversationService({
         }
       } catch (e) {
         failed = controller.signal.aborted && turn.stopReason === "userCanceled" ? null : e;
+      }
+      // 本轮结束后统一把作品卡片链接附在回复末尾（不会插在模型输出文字中间）。
+      if (!failed && Array.isArray(turn.artifactsToLink) && turn.artifactsToLink.length && !turn.complete) {
+        const links = turn.artifactsToLink.map((a) => `[${a.title || "打开作品"}](${a.url})`).join("  ");
+        const suffix = `\n\n---\n\n${links}`;
+        turn.text += suffix;
+        const s = stream();
+        if (s) writeEvent(s, streamEvent({ append: contentBlockAppend(turn.blockId, suffix) }));
       }
       turn.complete = true;
       turn.stopReason = turn.stopReason === "userCanceled" ? turn.stopReason : failed ? "error" : "endTurn";

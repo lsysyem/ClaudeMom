@@ -540,6 +540,13 @@ pub(in crate::backend) fn launch_original(
         // 完整功能模式直接用真实 Claude profile（无 --user-data-dir），启动前切到 1p 并记录回滚信息。
         let sets = profile_sets();
         apply_real_profile_one_p(&sets, root)?;
+        // 确保桥接 token 文件存在（start_backend 也会写同一路径，这里先写保证 mcpServers 注入时就有 token）。
+        let token_path = root.join("mcp-bridge-token");
+        if fs::read_to_string(&token_path).map(|t| t.trim().len() < 32).unwrap_or(true) {
+            let t = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+            let _ = write_private(&token_path, t.as_bytes());
+        }
+        let _ = super::apply_artifact_mcp_server(&sets, root, port);
         sync_quick_write_preference(&sets, quick_write)?;
         if cowork {
             apply_egress_proxy_config(&sets, port)?;

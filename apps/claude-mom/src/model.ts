@@ -83,6 +83,8 @@ export type ClaudeConfig = {
   simulator?: boolean;
   /** ArtifactApps：把 Artifact / Frame 安装为独立 macOS 桌面应用。 */
   artifactApps?: boolean;
+  /** 使用官方 3p 本地引擎渲染 Artifact（Design / Slides 原生内核），默认开。 */
+  artifactsNative?: boolean;
   /** 内置 Chromium 浏览器面板与 Chrome 扩展。 */
   builtinBrowser?: boolean;
   /** 并行子会话（sideSessions）。 */

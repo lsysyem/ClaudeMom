@@ -1,8 +1,8 @@
 //! 完整模式的配置切换、证书与录制资源。
 
 use super::{
-    GATEWAY_CONFIG_MARKER, ProfileSet, TemplateVersion, full_code_dir, gateway_flag, private_dir,
-    write_private,
+    GATEWAY_CONFIG_MARKER, ProfileSet, TemplateVersion, full_code_dir, gateway_flag, node_runtime,
+    private_dir, write_private,
 };
 use crate::host::host;
 use anyhow::{Context, Result, bail, ensure};
@@ -167,6 +167,96 @@ pub(in crate::backend) fn desktop_config_paths(sets: &[ProfileSet]) -> Vec<PathB
 
 pub(in crate::backend) fn switch_state_path(root: &Path) -> PathBuf {
     root.join(SWITCH_STATE_FILE)
+}
+
+const ARTIFACT_MCP_SERVER_KEY: &str = "claude-artifacts";
+
+/// 完整功能模式（1p）启动时，把本地 Artifact MCP stdio 桥注入 `claude_desktop_config.json` 的 mcpServers，
+/// 让桌面内置会话（Cowork / Code / Chat local）直接拿到 `mcp__claude-artifacts__*` 工具。
+/// 写入标记 `claudeMomManaged: true` 以便恢复配置时精准移除，不动用户自己的 MCP 配置。
+pub(in crate::backend) fn apply_artifact_mcp_server(sets: &[ProfileSet], root: &Path, port: u16) -> Result<()> {
+    let script = root.join("artifacts-mcp-stdio.mjs");
+    if !script.is_file() {
+        return Ok(());
+    }
+    let Some(node) = node_runtime_for_mcp(root) else {
+        return Ok(());
+    };
+    // token 文件与本地代理共享：存在则复用，不存在则在此原子创建（代理启动时优先读环境变量，其次读该文件）。
+    let token_path = root.join("mcp-bridge-token");
+    let token = match fs::read_to_string(&token_path) {
+        Ok(t) if t.trim().len() >= 32 => t.trim().to_string(),
+        _ => {
+            let fresh = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+            if write_private(&token_path, fresh.as_bytes()).is_err() { return Ok(()); }
+            fresh
+        }
+    };
+    for config_path in desktop_config_paths(sets) {
+        if let Some(parent) = config_path.parent() {
+            fs::create_dir_all(parent).ok();
+        }
+        let mut config: Value = match fs::read(&config_path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({})),
+            Err(_) => json!({}),
+        };
+        if !config.is_object() {
+            config = json!({});
+        }
+        let obj = config.as_object_mut().unwrap();
+        let mcp_servers = obj.entry("mcpServers").or_insert_with(|| json!({}));
+        if !mcp_servers.is_object() {
+            *mcp_servers = json!({});
+        }
+        // 只写入 1p 模式主 profile（deploymentMode=="1p" 或该文件存在于 data/mode 目录）；Claude-3p 目录保持原样。
+        let Some(path_str) = config_path.to_str() else { continue };
+        if path_str.contains("Claude-3p") || path_str.contains("Claude-3P") {
+            continue;
+        }
+        mcp_servers[ARTIFACT_MCP_SERVER_KEY] = json!({
+            "command": node,
+            "args": [script.to_string_lossy().to_string(), port.to_string(), token.clone()],
+            "env": { "CLAUDE_LOCAL_PROXY_PORT": port.to_string(), "CLAUDE_LOCAL_MCP_BRIDGE_TOKEN": token.clone() },
+        });
+        crate::fsutil::atomic_write(&config_path, &serde_json::to_vec_pretty(&config)?)?;
+    }
+    Ok(())
+}
+
+fn node_runtime_for_mcp(root: &Path) -> Option<PathBuf> {
+    // 优先复用本程序运行代理用的 node（支持 fetch/WebSocket 的 Node >= 20）。
+    if let Some(found) = node_runtime() {
+        return Some(found);
+    }
+    let _ = root;
+    None
+}
+
+pub(in crate::backend) fn remove_artifact_mcp_server(sets: &[ProfileSet]) -> Result<()> {
+    for config_path in desktop_config_paths(sets) {
+        let Ok(bytes) = fs::read(&config_path) else { continue };
+        let Ok(mut config) = serde_json::from_slice::<Value>(&bytes) else { continue };
+        let mut changed = false;
+        if let Some(mcp) = config.get_mut("mcpServers").and_then(Value::as_object_mut) {
+            // 仅当 mcpServers["claude-artifacts"] 指向本程序的 artifacts-mcp-stdio.mjs 时才移除，绝不误删用户同名配置。
+            let ours = mcp
+                .get(ARTIFACT_MCP_SERVER_KEY)
+                .and_then(|v| v.get("args"))
+                .and_then(Value::as_array)
+                .and_then(|args| args.first())
+                .and_then(Value::as_str)
+                .map(|arg| arg.replace('\\', "/").ends_with("/artifacts-mcp-stdio.mjs"))
+                .unwrap_or(false);
+            if ours {
+                mcp.remove(ARTIFACT_MCP_SERVER_KEY);
+                changed = true;
+            }
+        }
+        if changed {
+            crate::fsutil::atomic_write(&config_path, &serde_json::to_vec_pretty(&config)?)?;
+        }
+    }
+    Ok(())
 }
 
 pub(in crate::backend) fn is_managed_egress_config_library(library: &Path) -> bool {
@@ -452,6 +542,7 @@ pub(in crate::backend) fn apply_real_profile(sets: &[ProfileSet], root: &Path, m
 }
 
 pub(in crate::backend) fn restore_real_profile(sets: &[ProfileSet], root: &Path) -> Result<()> {
+    let _ = remove_artifact_mcp_server(sets);
     remove_managed_egress_config_libraries(sets)?;
     // 本程序写的第三方模式配置先删掉，原来的 configLibrary 才能放回原处。
     remove_gateway_libraries(sets)?;

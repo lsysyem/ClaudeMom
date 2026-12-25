@@ -94,6 +94,7 @@ macro_rules! linux_flags {
             watch_record,
             simulator,
             artifact_apps,
+            artifacts_native: _,
             builtin_browser,
             side_sessions,
             enabled: _,

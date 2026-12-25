@@ -411,6 +411,27 @@ export function createFrameAssets(resourcesDir) {
     }
 
     const entries = new Map();
+    const appMembers = new Map(); // app.asar 内的其他只读成员（如 frame-local-worker 脚本与 wasm）
+    const walkApp = (directory, parent = "") => {
+      for (const [name, entry] of Object.entries(directory)) {
+        if (!name || name === "." || name === ".." || /[/\\\0]/.test(name)) continue;
+        const member = parent ? `${parent}/${name}` : name;
+        if (entry.files !== undefined) {
+          if (entry.files && typeof entry.files === "object" && !Array.isArray(entry.files)) walkApp(entry.files, member);
+          continue;
+        }
+        if (entry.link !== undefined || entry.unpacked === true ||
+          !Number.isSafeInteger(entry.size) || entry.size < 0 ||
+          typeof entry.offset !== "string" || !/^(0|[1-9][0-9]*)$/.test(entry.offset)) continue;
+        const offset = Number(entry.offset);
+        if (!Number.isSafeInteger(offset) || offset + entry.size > stat.size - payloadStart) continue;
+        appMembers.set(member, { offset: payloadStart + offset, size: entry.size });
+      }
+    };
+    if (header?.files?.[".vite"]?.files?.build?.files) {
+      const flw = header.files[".vite"].files.build.files["frame-local-worker"];
+      if (flw?.files) walkApp(flw.files, ".vite/build/frame-local-worker");
+    }
     const walk = (directory, parent = "") => {
       for (const [name, entry] of Object.entries(directory)) {
         if (!name || name === "." || name === ".." || /[/\\\0]/.test(name) ||
@@ -537,6 +558,25 @@ export function createFrameAssets(resourcesDir) {
         files.sort((a, b) => a.path.localeCompare(b.path));
         typeFilesCache.set(key, files);
         return files;
+      },
+      readAppMember(member) {
+        if (closed || typeof member !== "string") return null;
+        const entry = appMembers.get(member);
+        if (!entry || entry.size > MAX_RESOURCE_BYTES) return null;
+        try {
+          const body = entry.size ? readExactly(fd, entry.size, entry.offset) : Buffer.alloc(0);
+          return { body, contentType: CONTENT_TYPES.get(path.extname(member).toLowerCase()) ?? "application/octet-stream", member };
+        } catch {
+          return null;
+        }
+      },
+      listFrameMembers() {
+        if (closed) return [];
+        return [...entries.entries()].map(([member, entry]) => ({ path: member, size: entry.size }));
+      },
+      readFrameMember(member) {
+        if (closed || typeof member !== "string" || member.includes("\0") || member.split("/").includes("..")) return null;
+        return readMember(member);
       },
       close() {
         if (closed) return;

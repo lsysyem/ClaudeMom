@@ -140,7 +140,7 @@ test("chat tool loop creates & publishes artifact, preserves project context, an
 
   assert.equal(conv.turns[0].complete, true);
   assert.equal(conv.turns[0].stopReason, "endTurn");
-  assert.equal(conv.turns[0].text, "Created your dashboard artifact.");
+  assert.match(conv.turns[0].text, /^Created your dashboard artifact\./);
   assert.equal(conv.turns[0].toolCalls.length, 3);
   assert.equal(artifacts.artifacts.listArtifacts().length, 1);
   assert.equal(artifacts.artifacts.listArtifacts()[0].id, createdSlug);

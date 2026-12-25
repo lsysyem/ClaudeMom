@@ -869,7 +869,7 @@ test("Desktop receives the native Computer Use rollout without enabling permissi
   assert.equal(result.body.features["40173473"].on, true);
   assert.equal(result.body.features["40173473"].off, false);
   // 2340532315：账号插件的同步；600735300：连接器登录在应用内完成；1978029737：原生文件预览。
-  assert.deepEqual(Object.keys(result.body.features).sort(), ["1291166712", "1978029737", "2340532315", "40173473", "600735300"]);
+  assert.deepEqual(Object.keys(result.body.features).sort(), ["1143815894", "1291166712", "1978029737", "2340532315", "2940196192", "40173473", "600735300"]);
   assert.equal(result.body.features["1978029737"].value.coworkNativeFilePreview, true);
   assert.equal(result.body.chicagoEnabled, undefined);
 });
